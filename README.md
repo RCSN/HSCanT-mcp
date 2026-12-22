@@ -8,7 +8,8 @@ HScanT 的本地 MCP（Model Context Protocol）服务，通过 stdio JSON-RPC 2
 
 完整使用指南（环境要求、工具参数、各平台后端说明、注意事项等）请查看 HScanT 文档站：
 
-- <https://hscant.cherry-embedded.org/software/MCP_usage_guide/>
+- MCP 使用指南：<https://hscant.cherry-embedded.org/software/MCP_usage_guide/>
+- Windows 二次开发指南：<https://hscant.cherry-embedded.org/software/Windows_SDK_guide/>
 
 ## 特性
 
@@ -19,7 +20,8 @@ HScanT 的本地 MCP（Model Context Protocol）服务，通过 stdio JSON-RPC 2
 - `get_capabilities` 查询设备与后端的多帧发送 / USB 合包能力，不打开 CAN 通道；
 - `send_frames` 一次提交 1~64 条报文：gs_usb 单接口模式且固件支持合包（v1.0.9+）时，相邻 CAN FD BRS 帧按 `batch_size`（1~4，默认 2）合并为一次 USB 写入，其余逐帧发送；写入失败不重试并在错误中报告已提交数量；
 - `send_frame` 与 `send_frames` 默认禁用，需显式传入 `--allow-tx` 开启；
-- MCP stdio 协议仅使用 Python 标准库实现，无需安装官方 `mcp` 包；仅 SLCAN 后端需要 `pyserial`。
+- MCP stdio 协议仅使用 Python 标准库实现，无需安装官方 `mcp` 包；仅 SLCAN 后端需要 `pyserial`；
+- 仓库 `sdk/` 目录提供 Windows 二次开发参考 SDK（Python / C，仅主机侧 gs_usb 协议实现，不含固件源码）。
 
 ## 环境要求
 
@@ -79,6 +81,24 @@ MCP 客户端配置示例（stdio），请将路径替换为本机实际路径�
 | `reset_device` | 释放 MCP 持有的设备句柄 |
 
 完整参数与限制以文档站为准。USB 多帧合包协议说明见文档站《自研上位机接入 CAN FD 多帧合包》。
+
+## Windows 二次开发 SDK
+
+`sdk/` 目录提供两个面向 Windows 的 gs_usb 二次开发参考实现，均只包含主机侧协议代码，不含固件源码：
+
+- `sdk/python/`：纯标准库 `ctypes` 实现的 `hscant` 包，支持 4 路 WinUSB 与单接口模式；
+- `sdk/c/`：WinUSB C API 静态库与示例程序（MinGW / MSVC）。
+
+```python
+from hscant import Frame, open_device
+
+with open_device() as dev:
+    ch = dev.open_channel(0, bitrate=500000)
+    ch.send(Frame(can_id=0x123, data=b"\x11\x22"))
+    print(ch.recv(timeout=0.5))
+```
+
+详见 [sdk/README.md](./sdk/README.md)、[Python SDK](./sdk/python/README.md) 与 [C SDK](./sdk/c/README.md)。
 
 ## 安全提示
 
