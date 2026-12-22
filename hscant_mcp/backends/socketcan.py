@@ -98,8 +98,8 @@ def enumerate_devices() -> List[Dict]:
                     "backend": "unsupported",
                     "channels": 4,
                     "supported": False,
-                    "hint": "Linux 下请双击按键切换到 gs_usb Linux 单接口模式（自检绿灯），"
-                    "或切到 SLCAN（自检蓝灯）；当前 4 路 WinUSB 模式未在 Linux 提供后端。",
+                    "hint": "Linux 下请双击按键切换到 gs_usb Linux 单接口模式，"
+                    "或切到 SLCAN；当前 4 路 WinUSB 模式未在 Linux 提供后端。",
                 }
             )
             devices.append(item)
@@ -110,7 +110,7 @@ def enumerate_devices() -> List[Dict]:
             hint = (
                 "未发现 4 个 SocketCAN 接口（当前: "
                 + (", ".join(ifaces) if ifaces else "无")
-                + "）。请确认内核 gs_usb 驱动已加载且支持多通道、设备处于自检绿灯模式。"
+                + "）。请确认内核 gs_usb 驱动已加载且支持多通道、设备处于 gs_usb 单接口模式。"
             )
         devices.append(
             {

@@ -387,6 +387,8 @@ class WinUsbGsUsbBackend(BaseBackend):
             raise UnsupportedError("WinUSB backend is only available on Windows")
         super().__init__(descriptor)
         self.mode = descriptor.get("mode", MODE_GS_USB_4IF)
+        self._batch_limit: Optional[int] = None
+        self._next_echo = 0
         self._paths = list(descriptor.get("paths", []))
         self._interfaces: List[_Interface] = []
         self._stop = threading.Event()
@@ -433,6 +435,7 @@ class WinUsbGsUsbBackend(BaseBackend):
                 thread = threading.Thread(target=self._reader_loop, args=(iface,), daemon=True)
                 thread.start()
                 self._threads.append(thread)
+            self._batch_limit = None
             self._opened = True
         except Exception:
             for iface in interfaces:
@@ -658,11 +661,36 @@ class WinUsbGsUsbBackend(BaseBackend):
                 pass
         return {"channel": channel, "closed": bool(was_open)}
 
-    def send_frame(self, channel: int, frame: Frame) -> Dict:
-        self._require_open(channel)
-        if not self._opened:
-            raise HscantError("device is closed")
-        iface = self._iface_for_channel(channel)
+    def _query_batch_limit(self, iface: _Interface) -> int:
+        if iface.interface_number != 0:
+            return 1
+        try:
+            reply = self._ctrl_in(iface, 0x50, 9, 8)
+        except (HscantError, OSError):
+            # Legacy firmware can stall an unsupported control request.
+            return 1
+        if len(reply) != 8 or reply[:4] != b"HGB1":
+            return 1
+        capacity = int.from_bytes(reply[4:], "little")
+        return capacity if 2 <= capacity <= 4 else 1
+
+    def max_batch_frames(self) -> int:
+        if self.mode != MODE_GS_USB_1IF:
+            return 1
+        if self._opened:
+            if self._batch_limit is None:
+                self._batch_limit = self._query_batch_limit(self._interfaces[0])
+            return self._batch_limit
+
+        # A capability query alone must not start a reader or open CAN channels.
+        raw = _open_raw_interface(self._paths[0])
+        try:
+            return self._query_batch_limit(_Interface(raw, 0))
+        finally:
+            winusb.WinUsb_Free(raw["iface"])
+            kernel.CloseHandle(raw["file"])
+
+    def _encode_frame(self, frame: Frame) -> bytes:
         can_id = frame.can_id | (CAN_EFF_FLAG if frame.ext else 0) | (CAN_RTR_FLAG if frame.rtr else 0)
         length = dlc_to_len(frame.dlc)
         payload = frame.data[:length].ljust(length, b"\x00")
@@ -671,8 +699,13 @@ class WinUsbGsUsbBackend(BaseBackend):
         else:
             payload = payload.ljust(8, b"\x00")
         flags = (GS_CAN_FLAG_FD if frame.fd else 0) | (GS_CAN_FLAG_BRS if frame.brs and frame.fd else 0)
-        header = struct.pack("<IIBBBB", 0, can_id, frame.dlc, channel, flags, 0)
-        packet = header + payload
+        # Keep each transmission distinct, reserving 0xffffffff for RX.
+        echo = self._next_echo
+        self._next_echo = (echo + 1) % 0xFFFFFFFF
+        return struct.pack("<IIBBBB", echo, can_id, frame.dlc, frame.channel, flags, 0) + payload
+
+    @staticmethod
+    def _write_packet(iface: _Interface, packet: bytes) -> None:
         buf = (c.c_ubyte * len(packet))(*packet)
         done = w.ULONG(0)
         with iface.write_lock:
@@ -680,10 +713,32 @@ class WinUsbGsUsbBackend(BaseBackend):
                 iface.iface, iface.bulk_out, buf, len(packet), c.byref(done), None
             )
         if not ok or done.value != len(packet):
-            self._inc(channel, "tx_errors")
             err = c.get_last_error()
             raise HscantError(f"USB write failed: {c.WinError(err)}")
-        self._inc(channel, "tx")
+
+    def _submit(self, iface: _Interface, frames: List[Frame]) -> None:
+        header = b""
+        if len(frames) > 1:
+            header = struct.pack("<4s4xBB2x", b"HGB1", len(frames), 0xFF)
+        packet = header + b"".join(self._encode_frame(frame) for frame in frames)
+        try:
+            self._write_packet(iface, packet)
+        except (HscantError, OSError):
+            for frame in frames:
+                self._inc(frame.channel, "tx_errors")
+            raise
+        for frame in frames:
+            self._inc(frame.channel, "tx")
+
+    def _send_batch(self, frames: List[Frame]) -> None:
+        self._submit(self._interfaces[0], frames)
+
+    def send_frame(self, channel: int, frame: Frame) -> Dict:
+        self._require_open(channel)
+        if not self._opened:
+            raise HscantError("device is closed")
+        self._submit(self._iface_for_channel(channel), [frame])
+        length = dlc_to_len(frame.dlc)
         return {
             "channel": channel,
             "id": f"0x{frame.can_id:X}",

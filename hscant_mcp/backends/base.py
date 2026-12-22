@@ -89,6 +89,51 @@ class BaseBackend:
     def send_frame(self, channel: int, frame: Frame) -> Dict:
         raise NotImplementedError
 
+    def max_batch_frames(self) -> int:
+        """Maximum number of CAN FD BRS frames per backend write."""
+        return 1
+
+    def _send_batch(self, frames: List[Frame]) -> None:
+        raise UnsupportedError("USB batch transmission unavailable")
+
+    def send_frames(self, frames: List[Frame], batch_size: int) -> Dict:
+        # Validate the entire request before the first write.
+        for frame in frames:
+            config = self._require_open(frame.channel).config
+            if config.get("mode") == "listen_only":
+                raise HscantError(f"channel {frame.channel} is listen-only")
+            if frame.fd and not config.get("fd"):
+                raise HscantError(f"channel {frame.channel} is not configured for CAN FD")
+
+        limit = min(batch_size, self.max_batch_frames()) if batch_size > 1 else 1
+        sent = batches = singles = 0
+        while sent < len(frames):
+            end = sent
+            for frame in frames[sent:sent + limit]:
+                if not (frame.fd and frame.brs) or frame.rtr:
+                    break
+                end += 1
+            try:
+                if end - sent >= 2:
+                    self._send_batch(frames[sent:end])
+                    batches += 1
+                    sent = end
+                else:
+                    frame = frames[sent]
+                    self.send_frame(frame.channel, frame)
+                    singles += 1
+                    sent += 1
+            except (HscantError, OSError) as exc:
+                # A failed write may still reach the bus. Never replay it.
+                raise HscantError(
+                    f"{sent}/{len(frames)} submitted before failure; "
+                    f"delivery of the failed write is unknown, no retry: {exc}"
+                ) from exc
+        return {
+            "submitted": sent, "batch_limit": limit,
+            "batch_writes": batches, "single_writes": singles,
+        }
+
     def set_termination(self, channel: int, enabled: bool) -> Dict:
         raise UnsupportedError(f"{self.backend_name} backend does not support termination control")
 

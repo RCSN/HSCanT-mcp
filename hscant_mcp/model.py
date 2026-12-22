@@ -12,9 +12,9 @@ MODE_GS_USB_1IF = "gs_usb_1if"
 MODE_SLCAN = "slcan"
 
 MODE_LABELS = {
-    MODE_GS_USB_4IF: "gs_usb 4 路 WinUSB（自检黄灯）",
-    MODE_GS_USB_1IF: "gs_usb Linux 单接口（自检绿灯）",
-    MODE_SLCAN: "SLCAN 4 路串口（自检蓝灯）",
+    MODE_GS_USB_4IF: "gs_usb 4 路 WinUSB",
+    MODE_GS_USB_1IF: "gs_usb Linux 单接口",
+    MODE_SLCAN: "SLCAN 4 路串口",
 }
 
 

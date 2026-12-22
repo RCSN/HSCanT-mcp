@@ -36,6 +36,24 @@ DATA_SCHEMA = {
 }
 
 
+MAX_FRAMES = 64
+FRAME_FIELDS = {
+    "channel": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
+    "id": ID_SCHEMA,
+    "data": DATA_SCHEMA,
+    "ext": {"type": "boolean", "description": "扩展帧（29 位 ID），默认按 ID 大小自动判断"},
+    "rtr": {"type": "boolean", "description": "远程帧 RTR，默认 false"},
+    "fd": {"type": "boolean", "description": "CAN FD 帧，默认 false"},
+    "brs": {"type": "boolean", "description": "CAN FD 比特率切换 BRS，默认 false"},
+    "dlc": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 15,
+        "description": "可选 DLC（0~8 或 FD 9~15）；不填按 data 长度推导",
+    },
+}
+
+
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_devices",
@@ -114,6 +132,41 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "get_capabilities",
+        "description": "查询当前设备和后端的多帧发送与 USB 合包能力，无需打开 CAN 通道。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"device": {"type": "string", "description": "设备 ID，可选"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "send_frames",
+        "description": (
+            "按顺序提交同一设备上已打开通道的多条报文，需要 --allow-tx。"
+            "支持时合并相邻 CAN FD BRS 帧，否则逐帧发送。提交成功不代表对端已接收。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": {"type": "string", "description": "设备 ID，可选"},
+                "batch_size": {
+                    "type": "integer", "minimum": 1, "maximum": 4, "default": 2,
+                    "description": "每次 USB 写入的帧数上限，1 禁用合包",
+                },
+                "frames": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_FRAMES,
+                    "items": {
+                        "type": "object", "properties": FRAME_FIELDS,
+                        "required": ["id"], "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["frames"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "send_frame",
         "description": (
             "通过已打开的通道发送一帧 CAN/CAN FD 数据。"
@@ -123,19 +176,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "device": {"type": "string", "description": "设备 ID，可选"},
-                "channel": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0},
-                "id": ID_SCHEMA,
-                "data": DATA_SCHEMA,
-                "ext": {"type": "boolean", "description": "扩展帧（29 位 ID），默认按 ID 大小自动判断"},
-                "rtr": {"type": "boolean", "description": "远程帧 RTR，默认 false"},
-                "fd": {"type": "boolean", "description": "CAN FD 帧，默认 false"},
-                "brs": {"type": "boolean", "description": "CAN FD 比特率切换 BRS，默认 false"},
-                "dlc": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 15,
-                    "description": "可选 DLC（0~8 或 FD 9~15）；不填按 data 长度推导",
-                },
+                **FRAME_FIELDS,
             },
             "required": ["id"],
             "additionalProperties": False,
@@ -145,7 +186,7 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "capture_frames",
         "description": (
             "在已打开的通道上等待 duration_ms 后，返回自上次 capture_frames 以来接收到的帧"
-            "（包含两次工具调用之间后台已经缓冲的帧，因此可以先 send_frame 再 capture_frames）。"
+            "（包含两次工具调用之间后台已经缓冲的帧，因此可以先 send_frame/send_frames 再 capture_frames）。"
             "返回样本帧及统计（received/bounded/echo/lost/truncated），采集进度按通道自动推进。"
         ),
         "inputSchema": {
@@ -246,6 +287,60 @@ def _arg_float(args: Dict, key: str, default=None):
         return float(value)
     except (TypeError, ValueError) as exc:
         raise HscantError(f"{key} must be a number: {value!r}") from exc
+
+
+def _parse_tx_frame(args: Dict) -> Frame:
+    channel = _arg_int(args, "channel", 0)
+    if isinstance(args.get("id"), bool):
+        raise HscantError("id must be a CAN ID")
+    if "id" not in args:
+        raise HscantError("missing required argument: id")
+    can_id, ext = parse_id(args["id"])
+    if args.get("ext") is not None:
+        ext_flag = _arg_bool(args, "ext", False)
+        if not ext_flag and can_id > 0x7FF:
+            raise HscantError("ext is false but ID exceeds 11 bits")
+        ext = ext_flag
+    rtr = _arg_bool(args, "rtr", False)
+    fd = _arg_bool(args, "fd", False)
+    brs = _arg_bool(args, "brs", False)
+    if rtr and fd:
+        raise HscantError("CAN FD does not support RTR")
+    if brs and not fd:
+        raise HscantError("brs requires fd=true")
+    data = parse_data(args.get("data"))
+    if rtr:
+        data = b""
+    dlc_arg = _arg_int(args, "dlc", None)
+    if dlc_arg is None:
+        dlc = len_to_dlc(len(data), fd)
+        expected_len = dlc_to_len(dlc)
+        if not rtr:
+            data = data.ljust(expected_len, b"\x00")
+    else:
+        if not 0 <= dlc_arg <= (15 if fd else 8):
+            raise HscantError("invalid DLC for selected frame type")
+        dlc = dlc_arg
+        expected_len = dlc_to_len(dlc)
+        if not rtr:
+            if len(data) > expected_len:
+                raise HscantError(
+                    f"data length {len(data)} exceeds DLC {dlc} payload length {expected_len}"
+                )
+            data = data.ljust(expected_len, b"\x00")
+    if not rtr and len(data) > (64 if fd else 8):
+        raise HscantError("payload too long for selected frame type")
+    return Frame(
+        channel=channel,
+        can_id=can_id,
+        ext=ext,
+        rtr=rtr,
+        fd=fd,
+        brs=brs,
+        dlc=dlc,
+        data=data,
+        direction="tx",
+    )
 
 
 class DeviceManager:
@@ -443,63 +538,45 @@ class McpServer:
             result = backend.close_channel(channel)
             return {"device": desc["id"], "mode": desc.get("mode"), **result}
 
-        if name == "send_frame":
+        if name == "get_capabilities":
+            desc = self.manager.select(args.get("device"))
+            backend = self.manager.get_backend(desc, create=False) or create_backend(desc)
+            limit = backend.max_batch_frames()
+            return {
+                "device": desc["id"], "mode": desc.get("mode"), "backend": backend.backend_name,
+                "firmware": desc.get("firmware"), "channels": backend.channel_count,
+                "tx_enabled": self.manager.allow_tx, "max_frames_per_call": MAX_FRAMES,
+                "usb_batch_supported": limit > 1, "max_batch_frames": limit,
+            }
+
+        if name in ("send_frame", "send_frames"):
             if not self.manager.allow_tx:
-                raise HscantError(
-                    "send_frame is disabled by default; restart hscant-mcp with --allow-tx to enable TX"
-                )
+                raise HscantError(f"{name} is disabled by default; restart hscant-mcp with --allow-tx to enable TX")
             desc = self.manager.select(args.get("device"))
             backend = self.manager.get_backend(desc, create=False)
-            channel = _arg_int(args, "channel", 0)
             if backend is None:
-                raise HscantError(f"channel {channel} is not open; call open_channel first")
-            if "id" not in args:
-                raise HscantError("missing required argument: id")
-            can_id, ext = parse_id(args["id"])
-            if args.get("ext") is not None:
-                ext_flag = _arg_bool(args, "ext", False)
-                if not ext_flag and can_id > 0x7FF:
-                    raise HscantError("ext is false but ID exceeds 11 bits")
-                ext = ext_flag
-            rtr = _arg_bool(args, "rtr", False)
-            fd = _arg_bool(args, "fd", False)
-            brs = _arg_bool(args, "brs", False)
-            if brs and not fd:
-                raise HscantError("brs requires fd=true")
-            data = parse_data(args.get("data"))
-            if rtr:
-                data = b""
-            dlc_arg = _arg_int(args, "dlc", None)
-            if dlc_arg is None:
-                dlc = len_to_dlc(len(data), fd)
-                expected_len = dlc_to_len(dlc)
-                if not rtr:
-                    data = data.ljust(expected_len, b"\x00")
+                raise HscantError("device is not open; call open_channel first")
+            if name == "send_frame":
+                frame = _parse_tx_frame(args)
+                result = backend.send_frame(frame.channel, frame)
             else:
-                if dlc_arg < 0 or dlc_arg > 15:
-                    raise HscantError("dlc must be within 0..15")
-                dlc = dlc_arg
-                expected_len = dlc_to_len(dlc)
-                if not rtr:
-                    if len(data) > expected_len:
-                        raise HscantError(
-                            f"data length {len(data)} exceeds DLC {dlc} payload length {expected_len}"
-                        )
-                    data = data.ljust(expected_len, b"\x00")
-            if not rtr and len(data) > (64 if fd else 8):
-                raise HscantError("payload too long for selected frame type")
-            frame = Frame(
-                channel=channel,
-                can_id=can_id,
-                ext=ext,
-                rtr=rtr,
-                fd=fd,
-                brs=brs,
-                dlc=dlc,
-                data=data,
-                direction="tx",
-            )
-            result = backend.send_frame(channel, frame)
+                items = args.get("frames")
+                if not isinstance(items, list) or not 1 <= len(items) <= MAX_FRAMES:
+                    raise HscantError(f"frames must contain 1..{MAX_FRAMES} items")
+                size = args.get("batch_size", 2)
+                if type(size) is not int or not 1 <= size <= 4:
+                    raise HscantError("batch_size must be an integer within 1..4")
+                if set(args) - {"device", "batch_size", "frames"}:
+                    raise HscantError("only device, batch_size and frames are allowed at the top level")
+                frames = []
+                for index, item in enumerate(items):
+                    try:
+                        if not isinstance(item, dict) or set(item) - FRAME_FIELDS.keys():
+                            raise HscantError("expected a frame object with no extra fields")
+                        frames.append(_parse_tx_frame(item))
+                    except (HscantError, TypeError, ValueError) as exc:
+                        raise HscantError(f"frames[{index}]: {exc}") from exc
+                result = backend.send_frames(frames, size)
             return {
                 "device": desc["id"],
                 "mode": desc.get("mode"),
@@ -754,7 +831,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--allow-tx",
         action="store_true",
-        help="enable send_frame tool (disabled by default for safety)",
+        help="enable send_frame and send_frames (disabled by default for safety)",
     )
     parser.add_argument(
         "--list-devices",
